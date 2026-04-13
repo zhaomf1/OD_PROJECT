@@ -1,173 +1,396 @@
 #include "main.h"
 #include "app.h"
 #include "stm32f4xx_hal.h"
-#include "stm32f4xx_hal_tim.h"  
+#include <stdio.h>
+#include <string.h>
 
 extern SPI_HandleTypeDef hspi2;
-TIM_HandleTypeDef htim2;
 
+static sensor_report_data_t g_sensor_report_data = {0};
+static osMutexId_t g_sensor_data_mutex = NULL;
 
-//获取OD值
-void get_od_data(od_channel_t channel, uint16_t *od_data)
+static uint8_t get_od_raw_data(od_channel_t channel, uint16_t *od_data);
+static void sort_u16_data(uint16_t *data, uint8_t length);
+static uint8_t ds18b20_reset_and_presence(void);
+static void ds18b20_write_byte(uint8_t data);
+static uint8_t ds18b20_read_byte(void);
+static void format_temp_text(const sensor_report_data_t *sensor_data, char *temp_text, uint16_t text_size);
+
+void sensor_data_init(void)
 {
-    uint16_t tx_dummy = 0xFFFF; // 哑元数据，用来产生时钟
-    uint16_t rx_data = 0;       // 存放读取到的光照值
+    const osMutexAttr_t sensor_data_mutex_attributes = {
+        .name = "sensorDataMutex"
+    };
+
+    g_sensor_data_mutex = osMutexNew(&sensor_data_mutex_attributes);
+
+    g_sensor_report_data.od_channel1_data = 0;
+    g_sensor_report_data.od_channel2_data = 0;
+    g_sensor_report_data.temperature_data = 0.0f;
+    g_sensor_report_data.temperature_valid = 0;
+}
+
+void sensor_data_update_od(uint16_t od_channel1_data, uint16_t od_channel2_data)
+{
+    if (g_sensor_data_mutex != NULL)
+    {
+        osMutexAcquire(g_sensor_data_mutex, osWaitForever);
+    }
+
+    g_sensor_report_data.od_channel1_data = od_channel1_data;
+    g_sensor_report_data.od_channel2_data = od_channel2_data;
+
+    if (g_sensor_data_mutex != NULL)
+    {
+        osMutexRelease(g_sensor_data_mutex);
+    }
+}
+
+void sensor_data_update_temp(float temperature_data, uint8_t temperature_valid)
+{
+    if (g_sensor_data_mutex != NULL)
+    {
+        osMutexAcquire(g_sensor_data_mutex, osWaitForever);
+    }
+
+    g_sensor_report_data.temperature_data = temperature_data;
+    g_sensor_report_data.temperature_valid = temperature_valid;
+
+    if (g_sensor_data_mutex != NULL)
+    {
+        osMutexRelease(g_sensor_data_mutex);
+    }
+}
+
+void sensor_data_get_snapshot(sensor_report_data_t *sensor_data)
+{
+    if (sensor_data == NULL)
+    {
+        return;
+    }
+
+    if (g_sensor_data_mutex != NULL)
+    {
+        osMutexAcquire(g_sensor_data_mutex, osWaitForever);
+    }
+
+    memcpy(sensor_data, &g_sensor_report_data, sizeof(sensor_report_data_t));
+
+    if (g_sensor_data_mutex != NULL)
+    {
+        osMutexRelease(g_sensor_data_mutex);
+    }
+}
+
+/* 获取 OD 原始值 */
+static uint8_t get_od_raw_data(od_channel_t channel, uint16_t *od_data)
+{
+    uint16_t tx_dummy = 0xFFFF;
+    uint16_t rx_data = 0;
     HAL_StatusTypeDef spi_ret;
 
-    // 1. 先释放所有片选，避免两路器件同时占用总线
+    if (od_data == NULL)
+    {
+        return 1;
+    }
+
     HAL_GPIO_WritePin(CHANNEL1_CS_GPIO_Port, CHANNEL1_CS_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(CHANNEL2_CS_GPIO_Port, CHANNEL2_CS_Pin, GPIO_PIN_SET);
     delay_us(2);
 
-    // 2. 拉低目标片选 (CS)，选中传感器
     switch (channel)
     {
         case OD_CHANNEL1:
             HAL_GPIO_WritePin(CHANNEL1_CS_GPIO_Port, CHANNEL1_CS_Pin, GPIO_PIN_RESET);
             break;
+
         case OD_CHANNEL2:
             HAL_GPIO_WritePin(CHANNEL2_CS_GPIO_Port, CHANNEL2_CS_Pin, GPIO_PIN_RESET);
             break;
+
         default:
             *od_data = 0xFFFF;
-            return;
+            return 1;
     }
+
     delay_us(2);
 
-    // 3. 全双工通信：发送数据的同时接收数据
     spi_ret = HAL_SPI_TransmitReceive(&hspi2, (uint8_t *)&tx_dummy, (uint8_t *)&rx_data, 1, 100);
-    
-    // 4. 拉高片选，释放传感器
-    switch (channel) {
+
+    switch (channel)
+    {
         case OD_CHANNEL1:
             HAL_GPIO_WritePin(CHANNEL1_CS_GPIO_Port, CHANNEL1_CS_Pin, GPIO_PIN_SET);
             break;
+
         case OD_CHANNEL2:
             HAL_GPIO_WritePin(CHANNEL2_CS_GPIO_Port, CHANNEL2_CS_Pin, GPIO_PIN_SET);
             break;
+
         default:
             break;
-    }    
+    }
+
     delay_us(2);
 
-    // 5. 将结果赋值给输出指针（通信失败返回哨兵值）
-    *od_data = (spi_ret == HAL_OK) ? rx_data : 0xFFFF;
+    if (spi_ret != HAL_OK)
+    {
+        *od_data = 0xFFFF;
+        return 1;
+    }
 
+    *od_data = rx_data;
+    return 0;
 }
 
+/* 获取 OD 过滤值：连续采样后取中位数，规避异常值 */
+uint8_t get_od_filtered_data(od_channel_t channel, uint16_t *od_data)
+{
+    uint16_t sample_data[OD_FILTER_SAMPLE_COUNT] = {0};
+    uint8_t valid_count = 0;
+    uint16_t raw_data = 0;
 
-/* 
- * 复位并检测存在脉冲 
- * 返回值: 0 = 成功 (检测到传感器), 1 = 失败
+    if (od_data == NULL)
+    {
+        return 1;
+    }
+
+    for (uint8_t i = 0; i < OD_FILTER_SAMPLE_COUNT; i++)
+    {
+        if (get_od_raw_data(channel, &raw_data) == 0)
+        {
+            sample_data[valid_count] = raw_data;
+            valid_count++;
+        }
+        delay_us(50);
+    }
+
+    if (valid_count == 0)
+    {
+        *od_data = 0xFFFF;
+        return 1;
+    }
+
+    sort_u16_data(sample_data, valid_count);
+    *od_data = sample_data[valid_count / 2U];
+
+    return 0;
+}
+
+static void sort_u16_data(uint16_t *data, uint8_t length)
+{
+    uint16_t temp = 0;
+
+    if ((data == NULL) || (length < 2U))
+    {
+        return;
+    }
+
+    for (uint8_t i = 0; i < (length - 1U); i++)
+    {
+        for (uint8_t j = 0; j < (length - 1U - i); j++)
+        {
+            if (data[j] > data[j + 1U])
+            {
+                temp = data[j];
+                data[j] = data[j + 1U];
+                data[j + 1U] = temp;
+            }
+        }
+    }
+}
+
+/*
+ * 复位并检测存在脉冲
+ * 返回值: 0 = 成功（检测到传感器），1 = 失败
  */
-static uint8_t DS18B20_ResetAndPresence(void)
+static uint8_t ds18b20_reset_and_presence(void)
 {
     uint8_t retry = 0;
 
-    // 1. 主机拉低总线
     DS18B20_LOW();
-    delay_us(500);        // 保持 500us (480~960us)
-    
-    // 2. 释放总线
+    delay_us(500);
+
     DS18B20_RELEASE();
-    
-    // 3. 等待传感器拉低总线 (存在脉冲)
-    while (DS18B20_READ() && retry < 100)
+
+    while (DS18B20_READ() && (retry < 100U))
     {
         retry++;
         delay_us(1);
     }
 
-    if (retry >= 100)
-        return 1; // 超时，未检测到传感器拉低
+    if (retry >= 100U)
+    {
+        return 1;
+    }
 
-    // 4. 等待传感器释放总线 (存在脉冲结束)
     retry = 0;
-    while (!DS18B20_READ() && retry < 200)
+    while ((!DS18B20_READ()) && (retry < 200U))
     {
         retry++;
         delay_us(1);
     }
-    
-    // 5. 额外延时，确保总线完全恢复
-    delay_us(200);               
+
+    delay_us(200);
     return 0;
 }
 
 /* 写一个字节（低位先行） */
-static void DS18B20_WriteByte(uint8_t data)
+static void ds18b20_write_byte(uint8_t data)
 {
-    for (uint8_t i = 0; i < 8; i++) {
-        DS18B20_LOW(); // 开始写时隙
-        
-        if (data & 0x01) {
-            // 写 "1"
-            delay_us(5);         // 短低电平
-            DS18B20_RELEASE();   // 释放
-            delay_us(60);        // 保持高电平直到时隙结束
-        } else {
-            // 写 "0"
-            delay_us(60);        // 持续拉低 60us
-            DS18B20_RELEASE();   // 释放
-            delay_us(5);         // 时隙结束前的短暂延时
+    for (uint8_t i = 0; i < 8U; i++)
+    {
+        DS18B20_LOW();
+
+        if (data & 0x01U)
+        {
+            delay_us(5);
+            DS18B20_RELEASE();
+            delay_us(60);
         }
+        else
+        {
+            delay_us(60);
+            DS18B20_RELEASE();
+            delay_us(5);
+        }
+
         data >>= 1;
     }
 }
 
 /* 读一个字节（低位先行） */
-static uint8_t DS18B20_ReadByte(void)
+static uint8_t ds18b20_read_byte(void)
 {
     uint8_t data = 0;
-    for (uint8_t i = 0; i < 8; i++) {
+
+    for (uint8_t i = 0; i < 8U; i++)
+    {
         data >>= 1;
-        
-        DS18B20_LOW();      // 主机拉低，启动读时隙
-        delay_us(2);        // 极短延时
-        DS18B20_RELEASE();  // 释放总线，传感器准备输出数据
-        delay_us(8);        // 采样点延时 (关键！6~15us 之间)
-        
+
+        DS18B20_LOW();
+        delay_us(2);
+        DS18B20_RELEASE();
+        delay_us(8);
+
         if (DS18B20_READ())
-            data |= 0x80;   // 读到高电平，置位最高位
-            
-        delay_us(55);       // 等待时隙结束 (总时间约 60us 以上)
+        {
+            data |= 0x80U;
+        }
+
+        delay_us(55);
     }
+
     return data;
 }
 
-
-/* 获取温度主函数 */
-float get_temp_data(void)
+/* 启动一次温度转换：只负责下发转换命令，不等待 750ms */
+uint8_t temp_sensor_start_convert(void)
 {
-    // 1. 复位并检测
-    if (DS18B20_ResetAndPresence() != 0)
-        return -1000.0f;    // 传感器不存在
+    if (ds18b20_reset_and_presence() != 0)
+    {
+        return 1;
+    }
 
-    // 2. 跳过 ROM (0xCC)
-    DS18B20_WriteByte(0xCC);
-    
-    // 3. 启动温度转换 (0x44)
-    DS18B20_WriteByte(0x44);
-    
-    // 4. 等待转换完成 (12位分辨率需要 750ms)
-    // 注意：这里用微秒延时死等，会占用 CPU
-    delay_us(750000); 
+    ds18b20_write_byte(0xCC);
+    ds18b20_write_byte(0x44);
 
-    // 5. 再次复位
-    if (DS18B20_ResetAndPresence() != 0)
-        return -1000.0f;
+    return 0;
+}
 
-    // 6. 跳过 ROM
-    DS18B20_WriteByte(0xCC);
-    
-    // 7. 读暂存器 (0xBE)
-    DS18B20_WriteByte(0xBE);
+/* 读取一次温度结果：需要在转换完成后再调用 */
+uint8_t temp_sensor_read_data(float *temp_data)
+{
+    uint16_t raw = 0;
 
-    // 8. 读取 2 字节数据
-    uint16_t raw = DS18B20_ReadByte();         // 低字节
-    raw |= ((uint16_t)DS18B20_ReadByte() << 8); // 高字节
+    if (temp_data == NULL)
+    {
+        return 1;
+    }
 
-    // 9. 数据转换
-    float temp = (int16_t)raw * 0.0625f;       
-    return temp;
+    if (ds18b20_reset_and_presence() != 0)
+    {
+        return 1;
+    }
+
+    ds18b20_write_byte(0xCC);
+    ds18b20_write_byte(0xBE);
+
+    raw = ds18b20_read_byte();
+    raw |= ((uint16_t)ds18b20_read_byte() << 8);
+
+    *temp_data = (int16_t)raw * 0.0625f;
+    return 0;
+}
+
+uint16_t format_uart_report_data(const sensor_report_data_t *sensor_data, uint8_t *uart_data, uint16_t uart_size)
+{
+    char temp_text[8] = {0};
+    int text_length = 0;
+
+    if ((sensor_data == NULL) || (uart_data == NULL) || (uart_size == 0U))
+    {
+        return 0;
+    }
+
+    format_temp_text(sensor_data, temp_text, sizeof(temp_text));
+
+    text_length = snprintf((char *)uart_data,
+                           uart_size,
+                           "%05u  %05u  %s\r\n",
+                           sensor_data->od_channel1_data,
+                           sensor_data->od_channel2_data,
+                           temp_text);
+
+    if ((text_length < 0) || ((uint16_t)text_length >= uart_size))
+    {
+        return 0;
+    }
+
+    return (uint16_t)text_length;
+}
+
+static void format_temp_text(const sensor_report_data_t *sensor_data, char *temp_text, uint16_t text_size)
+{
+    int16_t temp_x10 = 0;
+    uint16_t temp_abs_x10 = 0;
+
+    if ((sensor_data == NULL) || (temp_text == NULL) || (text_size < 5U))
+    {
+        return;
+    }
+
+    if (sensor_data->temperature_valid == 0U)
+    {
+        snprintf(temp_text, text_size, "--.-");
+        return;
+    }
+
+    if (sensor_data->temperature_data >= 0.0f)
+    {
+        temp_x10 = (int16_t)(sensor_data->temperature_data * 10.0f + 0.5f);
+    }
+    else
+    {
+        temp_x10 = (int16_t)(sensor_data->temperature_data * 10.0f - 0.5f);
+    }
+
+    temp_abs_x10 = (uint16_t)((temp_x10 < 0) ? (-temp_x10) : temp_x10);
+
+    if (temp_x10 < 0)
+    {
+        snprintf(temp_text,
+                 text_size,
+                 "-%u.%u",
+                 temp_abs_x10 / 10U,
+                 temp_abs_x10 % 10U);
+    }
+    else
+    {
+        snprintf(temp_text,
+                 text_size,
+                 "%u.%u",
+                 temp_abs_x10 / 10U,
+                 temp_abs_x10 % 10U);
+    }
 }
