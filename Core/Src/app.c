@@ -96,7 +96,7 @@ static uint8_t get_od_raw_data(od_channel_t channel, uint16_t *od_data)
 
     HAL_GPIO_WritePin(CHANNEL1_CS_GPIO_Port, CHANNEL1_CS_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(CHANNEL2_CS_GPIO_Port, CHANNEL2_CS_Pin, GPIO_PIN_SET);
-    delay_us(2);
+    delay_us(4);
 
     switch (channel)
     {
@@ -116,6 +116,12 @@ static uint8_t get_od_raw_data(od_channel_t channel, uint16_t *od_data)
     delay_us(2);
 
     spi_ret = HAL_SPI_TransmitReceive(&hspi2, (uint8_t *)&tx_dummy, (uint8_t *)&rx_data, 1, 100);
+
+    // if (HAL_SPI_Receive(&hspi2, (uint8_t *)&rx_data, 1, 100) != HAL_OK)
+    // {
+    //     *od_data = 0xFFFF;
+    //     return 1;  // 你也可以改成错误码处理
+    // }
 
     switch (channel)
     {
