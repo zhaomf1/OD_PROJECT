@@ -242,6 +242,7 @@ void start_uart_report_task(void *argument)
     static uint8_t uart_data[2][32] = {0};
     static uint8_t uart_buf_index = 0;
     uint16_t uart_length = 0;
+	static uint8_t state = 0;		//光源挡板
     sensor_report_data_t sensor_data = {0};
 
     /* USER CODE BEGIN start_uart_report_task */
@@ -254,6 +255,22 @@ void start_uart_report_task(void *argument)
         {
             HAL_UART_Transmit_DMA(&huart1, uart_data[uart_buf_index], uart_length);
             uart_buf_index ^= 1U;
+        }
+
+		//光源挡板
+		if (state == 0)
+        {
+            // 状态A：打开 PB8，关闭 PB9
+            light_shade_control(LIGHT_SHADE1, GPIO_PIN_SET);
+            light_shade_control(LIGHT_SHADE2, GPIO_PIN_RESET);
+            state = 1; 
+        }
+        else
+        {
+            // 状态B：关闭 PB8，打开 PB9
+            light_shade_control(LIGHT_SHADE1, GPIO_PIN_RESET);
+            light_shade_control(LIGHT_SHADE2, GPIO_PIN_SET);
+            state = 0;
         }
 
         osDelay(UART_REPORT_PERIOD_MS);

@@ -400,3 +400,22 @@ static void format_temp_text(const sensor_report_data_t *sensor_data, char *temp
                  temp_abs_x10 % 10U);
     }
 }
+
+
+//光源挡板控制
+void light_shade_control(light_shade_t light_shade, GPIO_PinState pin_state)
+{
+    switch (light_shade)
+    {
+        case LIGHT_SHADE1:
+            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, pin_state);
+            break;
+
+        case LIGHT_SHADE2:
+            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, pin_state);
+            break;
+
+        default:
+            break;
+    }   
+}

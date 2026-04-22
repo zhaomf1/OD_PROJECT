@@ -28,6 +28,13 @@
 
 typedef enum
 {
+    LIGHT_SHADE1 = 0,
+    LIGHT_SHADE2 = 1
+} light_shade_t;
+
+
+typedef enum
+{
     OD_CHANNEL1 = 0,
     OD_CHANNEL2 = 1
 } od_channel_t;
@@ -52,6 +59,8 @@ uint8_t get_od_filtered_data(od_channel_t channel, uint16_t *od_data);
 /* 温度采样接口（分步执行，避免阻塞等待 750ms） */
 uint8_t temp_sensor_start_convert(void);
 uint8_t temp_sensor_read_data(float *temp_data);
+
+void light_shade_control(light_shade_t light_shade, GPIO_PinState pin_state);
 
 /* UART 上报格式化接口 */
 uint16_t format_uart_report_data(const sensor_report_data_t *sensor_data, uint8_t *uart_data, uint16_t uart_size);
